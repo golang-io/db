@@ -7,7 +7,10 @@ package duckdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 
 	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/golang-io/db"
@@ -19,8 +22,25 @@ var ErrNotSupport = fmt.Errorf("duckdb: notsupport: %w", gorm.ErrUnsupportedDriv
 
 func init() {
 	db.Register("duckdb", func(dsn string, _ *db.Options) (gorm.Dialector, error) {
+		if err := validateDSN(dsn); err != nil {
+			return nil, err
+		}
 		return Dialector(dsn), nil
 	})
+}
+
+// validateDSN 按 duckdb-go 规则预校验 DSN 的 URL 语法；若解析失败，剥离 *url.Error 中回显的原始连接串以防泄露查询参数凭据。
+func validateDSN(dsn string) error {
+	if dsn == ":memory:" || strings.HasPrefix(dsn, ":memory:?") {
+		dsn = dsn[len(":memory:"):]
+	}
+	if _, err := url.Parse(dsn); err != nil {
+		if urlErr, ok := errors.AsType[*url.Error](err); ok && urlErr.Err != nil {
+			return urlErr.Err
+		}
+		return err
+	}
+	return nil
 }
 
 // Dialector 返回 DuckDB 方言驱动。
@@ -33,7 +53,7 @@ func Open(ctx context.Context, options db.Options, opts ...db.Option) (*gorm.DB,
 	return db.OpenDB(ctx, options.WithScheme("duckdb"), opts...)
 }
 
-// New 登记 DuckDB 托管实例。首次 GetDB 时开始拨号，还没连上就等待。
+// New 按名登记 DuckDB 托管配置，首次 GetDB 时懒加载建连（失败按 MaxRetry 重试）。
 func New(options db.Options, opts ...db.Option) error {
 	return db.CreateDB(options.WithScheme("duckdb"), opts...)
 }

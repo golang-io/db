@@ -68,13 +68,13 @@ URL 去掉 `sqlite://` 后就是 DSN，有两种形式：
 
 | URL | 最终 DSN | 最大连接数 | 存活 / 空闲回收 |
 |---|---|---|---|
-| `sqlite:///data/app.db` | `/data/app.db?_txlock=immediate` | 50 | 5m / 1m |
-| `sqlite://data/app.db`（相对路径） | `data/app.db?_txlock=immediate` | 50 | 5m / 1m |
-| `sqlite:///data/app.db?_pragma=journal_mode(WAL)` | `/data/app.db?_pragma=journal_mode(WAL)&_txlock=immediate` | 50 | 5m / 1m |
-| `sqlite:///data/app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)` | `/data/app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_txlock=immediate` | 50 | 5m / 1m |
-| `sqlite://file:/data/app.db?mode=rwc` | `file:/data/app.db?mode=rwc&_txlock=immediate` | 50 | 5m / 1m |
-| `sqlite:///data/app.db?_txlock=deferred` | `/data/app.db?_txlock=deferred`（已指定，不追加） | 50 | 5m / 1m |
-| `sqlite:///data/app.db?mode=memory` | `/data/app.db?mode=memory&_txlock=immediate` | 50 | 5m / 1m |
+| `sqlite:///data/app.db` | `/data/app.db?_txlock=immediate` | 50 | 1h / 10m |
+| `sqlite://data/app.db`（相对路径） | `data/app.db?_txlock=immediate` | 50 | 1h / 10m |
+| `sqlite:///data/app.db?_pragma=journal_mode(WAL)` | `/data/app.db?_pragma=journal_mode(WAL)&_txlock=immediate` | 50 | 1h / 10m |
+| `sqlite:///data/app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)` | `/data/app.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_txlock=immediate` | 50 | 1h / 10m |
+| `sqlite://file:/data/app.db?mode=rwc` | `file:/data/app.db?mode=rwc&_txlock=immediate` | 50 | 1h / 10m |
+| `sqlite:///data/app.db?_txlock=deferred` | `/data/app.db?_txlock=deferred`（已指定，不追加） | 50 | 1h / 10m |
+| `sqlite:///data/app.db?mode=memory` | `/data/app.db?mode=memory&_txlock=immediate` | 50 | 1h / 10m |
 
 文件库的 `file:/data/app.db` 中，`/data/app.db` 是真实的磁盘路径。最后一行不以 `file:` 开头，`mode=memory` 被丢弃，实际仍是文件库。
 

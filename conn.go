@@ -35,21 +35,24 @@ func splitDatabaseURL(raw string) (scheme, dsn string, ok bool) {
 	return scheme, dsn, true
 }
 
-// CreateDB 按名注册实例，首次 GetDB 才建连，失败每 10s 重试。
+// CreateDB 按名登记托管数据库实例，首次 GetDB 时懒加载建连并缓存连接池。
+// 建连失败按 MaxRetry 重试（间隔 10s）：0 不重试，>0 再试 MaxRetry 次后通过 GetDB 返回的会话报错，<0 无限重试。
 // Name 必填，URL 格式为 scheme://dsn；工厂须从 DSN 创建连接池。
 func CreateDB(options Options, opts ...Option) error {
 	o := newOptions(options, opts...)
 	if o.Name == "" {
 		return fmt.Errorf("name is required")
 	}
-	if _, ok := dbm[o.Name]; ok {
-		return fmt.Errorf("db %q already exists", o.Name)
-	}
 	dialector, err := o.dialector()
 	if err != nil {
 		return err
 	}
-	Load(newInstance(o, dialector))
+	mu.Lock()
+	defer mu.Unlock()
+	if _, ok := instances[o.Name]; ok {
+		return fmt.Errorf("db %q already exists", o.Name)
+	}
+	instances[o.Name] = newDBInstance(o, dialector)
 	return nil
 }
 

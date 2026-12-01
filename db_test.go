@@ -11,11 +11,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -52,6 +55,10 @@ func Test_DBLogger(t *testing.T) {
 	dl.Trace(ctx, time.Now(), func() (string, int64) {
 		return "SELECT err", 0
 	}, fmt.Errorf("test error"))
+
+	// 验证 output 传 nil 时自动回退到默认输出，不会 panic。
+	nilLogger := db.NewDBLogger(nil, logger.Info, 100*time.Millisecond)
+	nilLogger.Info(ctx, "fallback stdout %d", 1)
 }
 
 // TestDBLogger_RecordNotFound ErrRecordNotFound 不应打印 ERROR
@@ -163,7 +170,7 @@ func TestDatabaseURL_PreservesDSN(t *testing.T) {
 			if err := db.CreateDB(opts); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = db.Get(opts.Name).Close() })
+			t.Cleanup(func() { _ = db.CloseDB(opts.Name) })
 			if gotDSN != dsn || gotURL != opts.URL {
 				t.Fatalf("DSN=%q, URL=%q; want %q, %q", gotDSN, gotURL, dsn, opts.URL)
 			}
@@ -183,7 +190,7 @@ func TestDatabaseURL_Invalid(t *testing.T) {
 	}
 }
 
-// TestCreateDB_Duplicate 同名重复注册应报错；Name 为空不应注册
+// TestCreateDB_Duplicate 同名重复注册应报错；CloseDB 后可重新注册，且重复 CloseDB 幂等。
 func TestCreateDB_Duplicate(t *testing.T) {
 	opts := db.Options{Name: uniq("test-dup"), URL: "sqlite://:memory:"}
 	if err := db.CreateDB(opts); err != nil {
@@ -191,6 +198,25 @@ func TestCreateDB_Duplicate(t *testing.T) {
 	}
 	if err := db.CreateDB(opts); err == nil {
 		t.Fatal("expect duplicate error")
+	}
+	if err := db.CloseDB(opts.Name); err != nil {
+		t.Fatalf("CloseDB: %v", err)
+	}
+	// 关闭后配置与连接均已移除，同名可再次 CreateDB。
+	if err := db.CreateDB(opts); err != nil {
+		t.Fatalf("re-CreateDB after CloseDB: %v", err)
+	}
+	if g := db.GetDB(context.Background(), opts.Name); g == nil {
+		t.Fatal("re-registered instance failed to connect")
+	}
+	if err := db.CloseDB(opts.Name); err != nil {
+		t.Fatalf("CloseDB: %v", err)
+	}
+	if err := db.CloseDB(opts.Name); err != nil {
+		t.Fatalf("idempotent CloseDB: %v", err)
+	}
+	if _, err := db.Query(context.Background(), opts.Name, "SELECT 1"); err == nil {
+		t.Fatal("expect not found after CloseDB")
 	}
 	if err := db.CreateDB(db.Options{URL: "sqlite://:memory:"}); err == nil {
 		t.Fatal("expect name required error")
@@ -240,10 +266,9 @@ func TestCreateDB_NameOptions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			in := db.Get(wantName)
-			t.Cleanup(func() { _ = in.Close() })
-			if in.Name() != wantName {
-				t.Fatalf("registered name=%q, want %q", in.Name(), wantName)
+			t.Cleanup(func() { _ = db.CloseDB(wantName) })
+			if g := db.GetDB(context.Background(), wantName); g == nil {
+				t.Fatalf("GetDB(%q) returned nil", wantName)
 			}
 			if err := db.CreateDB(db.Options{Name: uniq("other"), URL: opts.URL}, db.Name(wantName)); err == nil {
 				t.Fatal("duplicate final name must be rejected")
@@ -258,6 +283,7 @@ func TestQuery_Types(t *testing.T) {
 	if err := db.CreateDB(db.Options{Name: name, URL: "sqlite://:memory:", LogLevel: logger.Silent}); err != nil {
 		t.Fatalf("CreateDB: %v", err)
 	}
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 	rows, err := db.Query(context.Background(), name, "SELECT 1 AS a, NULL AS b, 'x' AS c, 1.5 AS d")
 	if err != nil {
 		t.Fatalf("Query: %v", err)
@@ -273,7 +299,7 @@ func TestQuery_DuplicateColumns(t *testing.T) {
 	if err := db.CreateDB(db.Options{Name: name, URL: "sqlite://:memory:", LogLevel: logger.Silent}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Get(name).Close() })
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 	ctx := context.Background()
 	for _, query := range []string{
 		"SELECT 1 AS id, 2 AS id",
@@ -378,7 +404,7 @@ func TestPrepareStmtDisabledByDefault(t *testing.T) {
 			case "GetDB":
 				err = db.CreateDB(opts)
 				if err == nil {
-					t.Cleanup(func() { _ = db.Get(opts.Name).Close() })
+					t.Cleanup(func() { _ = db.CloseDB(opts.Name) })
 					g = db.GetDB(ctx, opts.Name)
 				}
 			}
@@ -476,7 +502,7 @@ func TestStreamBatch_InvalidBatch(t *testing.T) {
 	if err := db.CreateDB(db.Options{Name: name, URL: "sqlite://:memory:", LogLevel: logger.Silent}); err != nil {
 		t.Fatalf("CreateDB: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Get(name).Close() })
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 	for _, b := range []int{0, -1} {
 		if _, err := db.StreamBatch(context.Background(), name, "SELECT 1", nil, b, func([]map[string]any) error { return nil }); err == nil {
 			t.Fatalf("batch=%d: expect error", b)
@@ -488,40 +514,418 @@ func TestStreamBatch_InvalidBatch(t *testing.T) {
 	if _, err := db.StreamBatch(context.Background(), name, "SELECT 1 WHERE 0", nil, 10, nil); err == nil {
 		t.Fatal("StreamBatch with nil callback must return error even on empty result set")
 	}
+
+	// 验证空结果集不触发回调、多批次与尾批切分正确且回调直接保留批次切片时互不覆盖。
+	ctx := context.Background()
+	cnt, err := db.StreamBatch(ctx, name, "SELECT 1 AS n WHERE 0", nil, 2, func([]map[string]any) error {
+		t.Fatal("callback must not be called on empty result set")
+		return nil
+	})
+	if err != nil || cnt != 0 {
+		t.Fatalf("empty StreamBatch: cnt=%d, err=%v", cnt, err)
+	}
+
+	var retained [][]map[string]any
+	cnt, err = db.StreamBatch(ctx, name, "SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5", nil, 2, func(rows []map[string]any) error {
+		retained = append(retained, rows)
+		return nil
+	})
+	wantBatches := [][]map[string]any{
+		{{"n": int64(1)}, {"n": int64(2)}},
+		{{"n": int64(3)}, {"n": int64(4)}},
+		{{"n": int64(5)}},
+	}
+	if err != nil || cnt != 5 || !reflect.DeepEqual(retained, wantBatches) {
+		t.Fatalf("StreamBatch: cnt=%d, err=%v, got=%v, want=%v", cnt, err, retained, wantBatches)
+	}
+	if cap(retained[0]) != 2 || cap(retained[1]) != 2 || cap(retained[2]) != 1 {
+		t.Fatalf("batch capacities = [%d, %d, %d], want [2, 2, 1]", cap(retained[0]), cap(retained[1]), cap(retained[2]))
+	}
+
+	// 验证超大 batch（含 math.MaxInt）下不触发 makeslice panic，且仅返回 1 行尾批时容量缩容为 1，不占住整批底层数组。
+	for _, hugeBatch := range []int{1_000_000, math.MaxInt} {
+		var tail []map[string]any
+		cnt, err = db.StreamBatch(ctx, name, "SELECT 1 AS n", nil, hugeBatch, func(rows []map[string]any) error {
+			tail = rows
+			return nil
+		})
+		if err != nil || cnt != 1 || len(tail) != 1 || cap(tail) != 1 {
+			t.Fatalf("batch=%d tail: cnt=%d, len=%d, cap=%d, err=%v; want len=1, cap=1", hugeBatch, cnt, len(tail), cap(tail), err)
+		}
+	}
 }
 
-// TestGetDB_Unreachable 数据库连不上时 GetDB 一直等待，ctx 超时也不会返回。
+// TestGetDB_Unreachable MaxRetry<0 时无超时的调用持续等待直至 CloseDB 唤醒；
+// 带超时的 GetDB / Query 则按各自 ctx 提前返回 DeadlineExceeded，且不中断后台共享拨号。
 func TestGetDB_Unreachable(t *testing.T) {
 	name := uniq("test-unreachable")
-	if err := db.CreateDB(db.Options{Name: name, URL: "mysql://root:root@tcp(127.0.0.1:1)/db?charset=utf8mb4"}); err != nil {
+	if err := db.CreateDB(db.Options{Name: name, URL: "mysql://root:root@tcp(127.0.0.1:1)/db?charset=utf8mb4", MaxRetry: -1}); err != nil {
 		t.Fatalf("CreateDB: %v", err)
 	}
-	in := db.Get(name)
-	defer in.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 
-	// 主协程先拿到实例引用，避免未退出的等待协程在后续用例注册新实例时并发读取 dbm。
-	returned := make(chan struct{})
+	// 无超时的调用在库不可达时保持等待。
+	returned := make(chan *gorm.DB, 1)
 	go func() {
-		in.GetDB(ctx)
-		close(returned)
+		returned <- db.GetDB(context.Background(), name)
 	}()
+
+	// 带超时的 GetDB 与 Query 在等待期间按 ctx 提前退出，不阻塞协程。
+	shortCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	if err := db.GetDB(shortCtx, name).Exec("SELECT 1").Error; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("GetDB with timeout ctx: want DeadlineExceeded, got %v", err)
+	}
+	qCtx, qCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer qCancel()
+	if _, err := db.Query(qCtx, name, "SELECT 1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Query with timeout ctx: want DeadlineExceeded, got %v", err)
+	}
+
 	select {
 	case <-returned:
-		t.Fatal("GetDB returned while the database is unreachable")
-	case <-ctx.Done():
+		t.Fatal("background GetDB returned while the database is still unreachable")
+	default:
 	}
+
+	if err := db.CloseDB(name); err != nil {
+		t.Fatalf("CloseDB: %v", err)
+	}
+	select {
+	case g := <-returned:
+		if g == nil || g.Error == nil || !strings.Contains(g.Error.Error(), "closed") {
+			t.Fatalf("want closed error handle when woken by CloseDB, got %v", g)
+		}
+		if err := g.Exec("SELECT 1").Error; err == nil || !strings.Contains(err.Error(), "closed") {
+			t.Fatalf("want chained closed error, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("CloseDB did not wake blocked GetDB waiter")
+	}
+
+	if err := db.GetDB(context.Background(), name).Exec("SELECT 1").Error; err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("want chained not found error after CloseDB, got %v", err)
+	}
+}
+
+// TestGetDB_ContextCancelDoesNotAbortSharedDial 短超时请求提前取消时，仅退出自身等待，后台拨号完成后后续请求直接复用。
+func TestGetDB_ContextCancelDoesNotAbortSharedDial(t *testing.T) {
+	name := uniq("ctx-shared-dial")
+	d := newBlocking()
+	db.CreateForTest(db.Options{Name: name, LogLevel: logger.Silent}, d, 0)
+	t.Cleanup(func() { _ = db.CloseDB(name) })
+
+	shortCtx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- db.GetDB(shortCtx, name).Exec("SELECT 1").Error
+	}()
+	<-d.started
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("want context.Canceled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled caller did not exit promptly")
+	}
+
+	// 放行后台拨号后，后续调用可直接拿到已完成初始化的连接池。
+	close(d.release)
+	var n int
+	if err := db.GetDB(context.Background(), name).Raw("SELECT 1").Scan(&n).Error; err != nil || n != 1 {
+		t.Fatalf("shared dial result unavailable: n=%d, err=%v", n, err)
+	}
+}
+
+// TestConnectDB_TimeoutWaitersDoNotAccumulateChannels 验证单轮拨号阻塞期间多波次请求超时退出时，
+// 始终复用唯一共享拨号轮次（*dialCall），不产生额外拨号轮次，且 CloseDB 后正确摘除并回收旧池。
+func TestConnectDB_TimeoutWaitersDoNotAccumulateChannels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		name := uniq("timeout-no-chan-leak")
+		d := newBlocking()
+		db.CreateForTest(db.Options{Name: name, LogLevel: logger.Silent}, d, 0)
+		defer func() { _ = db.CloseDB(name) }()
+
+		if got := db.DialRoundForTest(name); got != 0 {
+			t.Fatalf("dial round before first call = %#x, want 0", got)
+		}
+
+		runTimeoutWave := func(n int) {
+			var wg sync.WaitGroup
+			for range n {
+				wg.Go(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+					defer cancel()
+					if _, err := db.Query(ctx, name, "SELECT 1"); !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("want DeadlineExceeded, got %v", err)
+					}
+				})
+			}
+			wg.Wait()
+		}
+
+		// 首轮触发共享拨号，阻塞在 d.release 上。
+		runTimeoutWave(64)
+		<-d.started
+		round := db.DialRoundForTest(name)
+		if round == 0 {
+			close(d.release)
+			t.Fatal("expected active shared dial round")
+		}
+
+		// 多波次并发等待者超时退出期间，必须始终共用同一个 dialCall，不新建拨号轮次（若重复 Initialize，d.started 会 panic）。
+		for wave := range 8 {
+			runTimeoutWave(128)
+			if got := db.DialRoundForTest(name); got != round {
+				close(d.release)
+				t.Fatalf("wave %d dial round = %#x, want %#x", wave, got, round)
+			}
+		}
+
+		// CloseDB 立即注销实例，放行阻塞中的旧拨号后旧连接池被自动关闭。
+		if err := db.CloseDB(name); err != nil {
+			close(d.release)
+			t.Fatalf("CloseDB: %v", err)
+		}
+		if got := db.DialRoundForTest(name); got != 0 {
+			close(d.release)
+			t.Fatalf("dial round after CloseDB = %#x, want 0", got)
+		}
+
+		close(d.release)
+		synctest.Wait()
+		if pool := d.Pool(); pool == nil || pool.Ping() == nil {
+			t.Fatalf("stale pool created after CloseDB must be closed, pool=%v", pool)
+		}
+	})
+}
+
+type countLogger struct {
+	infos atomic.Int32
+	errs  atomic.Int32
+}
+
+func (l *countLogger) Info(context.Context, string, ...any)  { l.infos.Add(1) }
+func (l *countLogger) Warn(context.Context, string, ...any)  {}
+func (l *countLogger) Error(context.Context, string, ...any) { l.errs.Add(1) }
+
+// TestGetDB_MaxRetryZero 不重试：首次建连失败不缓存连接并返回携带错误的会话，故障恢复后再次 GetDB 懒建连成功并缓存。
+func TestGetDB_MaxRetryZero(t *testing.T) {
+	name := uniq("test-maxretry-zero")
+	logCount := &countLogger{}
+	db.CreateForTest(db.Options{Name: name, LogLevel: logger.Silent, MaxRetry: 0, Log: logCount}, &flakyDialector{Dialector: sqlite.Open(":memory:"), failures: 1}, 0)
+	t.Cleanup(func() { _ = db.CloseDB(name) })
+
+	if err := db.GetDB(context.Background(), name).Exec("SELECT 1").Error; err == nil || !strings.Contains(err.Error(), "initialize failed") {
+		t.Fatalf("MaxRetry=0 must propagate dial error on first failure, got %v", err)
+	}
+	if logCount.errs.Load() != 1 {
+		t.Fatalf("error log count=%d, want 1", logCount.errs.Load())
+	}
+
+	// 首次失败未缓存连接，后续调用重新懒建连成功后缓存并返回可用连接。
+	g := db.GetDB(context.Background(), name)
+	if g == nil || g.Error != nil {
+		t.Fatalf("subsequent GetDB must redial and succeed after fault recovery, err=%v", g.Error)
+	}
+	var n int
+	if err := g.Raw("SELECT 1").Scan(&n).Error; err != nil || n != 1 {
+		t.Fatalf("SELECT 1 = %d, err=%v", n, err)
+	}
+	if logCount.infos.Load() != 1 {
+		t.Fatalf("info log count=%d, want 1", logCount.infos.Load())
+	}
+}
+
+// TestGetDB_MaxRetryExhausted 有限重试耗尽后 GetDB 返回携带错误的会话，不再无限等待。
+func TestGetDB_MaxRetryExhausted(t *testing.T) {
+	name := uniq("test-maxretry-exhausted")
+	db.CreateForTest(db.Options{Name: name, LogLevel: logger.Silent, MaxRetry: 2}, &flakyDialector{Dialector: sqlite.Open(":memory:"), failures: 100}, 20*time.Millisecond)
+	t.Cleanup(func() { _ = db.CloseDB(name) })
+
+	start := time.Now()
+	g := db.GetDB(context.Background(), name)
+	if g == nil || g.Error == nil {
+		t.Fatal("expected error handle after MaxRetry exhausted")
+	}
+	// 2 次重试间隔约 40ms，允许调度抖动。
+	if d := time.Since(start); d < 40*time.Millisecond {
+		t.Fatalf("returned too fast: %v", d)
+	}
+}
+
+// TestMaxRetryOption 验证 db.MaxRetry Option 可覆盖结构体配置（含显式覆盖为 0 与覆盖为正整数重试）。
+func TestMaxRetryOption(t *testing.T) {
+	t.Run("override negative with zero", func(t *testing.T) {
+		scheme := uniq("maxretry-opt-zero")
+		var attempts atomic.Int32
+		db.Register(scheme, func(string, *db.Options) (gorm.Dialector, error) {
+			return &flakyDialector{
+				Dialector: sqlite.Open(":memory:"),
+				failures:  10,
+				onAttempt: func() { attempts.Add(1) },
+			}, nil
+		})
+		name := uniq("maxretry-opt-zero")
+		if err := db.CreateDB(
+			db.Options{Name: name, URL: scheme + "://test", MaxRetry: -1, LogLevel: logger.Silent},
+			db.MaxRetry(0),
+		); err != nil {
+			t.Fatalf("CreateDB: %v", err)
+		}
+		t.Cleanup(func() { _ = db.CloseDB(name) })
+
+		if g := db.GetDB(context.Background(), name); g == nil || g.Error == nil {
+			t.Fatal("expected error handle when db.MaxRetry(0) overrides MaxRetry=-1")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts = %d, want 1", got)
+		}
+	})
+
+	t.Run("override zero with positive", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			scheme := uniq("maxretry-opt-pos")
+			var attempts atomic.Int32
+			db.Register(scheme, func(string, *db.Options) (gorm.Dialector, error) {
+				return &flakyDialector{
+					Dialector: sqlite.Open(":memory:"),
+					failures:  2,
+					onAttempt: func() { attempts.Add(1) },
+				}, nil
+			})
+			name := uniq("maxretry-opt-pos")
+			if err := db.CreateDB(
+				db.Options{Name: name, URL: scheme + "://test", MaxRetry: 0, LogLevel: logger.Silent},
+				db.MaxRetry(2),
+			); err != nil {
+				t.Fatalf("CreateDB: %v", err)
+			}
+			defer func() { _ = db.CloseDB(name) }()
+
+			start := time.Now()
+			g := db.GetDB(context.Background(), name)
+			if g == nil || g.Error != nil {
+				t.Fatalf("expected connection after 2 retries, err=%v", g.Error)
+			}
+			// 默认重试间隔 10s，2 次重试虚拟时间推进 20s。
+			if elapsed := time.Since(start); elapsed < 20*time.Second {
+				t.Fatalf("elapsed = %v, want >= 20s", elapsed)
+			}
+			if got := attempts.Load(); got != 3 {
+				t.Fatalf("attempts = %d, want 3", got)
+			}
+		})
+	})
+}
+
+// TestQueryAndStream_ConnectFailure 验证懒建连失败或等待期间关闭时 Query / Stream / StreamBatch 返回错误。
+func TestQueryAndStream_ConnectFailure(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("dial error propagated", func(t *testing.T) {
+		name := uniq("stream-dial-fail")
+		db.CreateForTest(
+			db.Options{Name: name, LogLevel: logger.Silent, MaxRetry: 0},
+			&flakyDialector{Dialector: sqlite.Open(":memory:"), failures: 10},
+			0,
+		)
+		t.Cleanup(func() { _ = db.CloseDB(name) })
+
+		if _, err := db.Query(ctx, name, "SELECT 1"); err == nil || !strings.Contains(err.Error(), "initialize failed") {
+			t.Fatalf("Query: want initialize failed error, got %v", err)
+		}
+		if _, err := db.Stream(ctx, name, "SELECT 1", nil, func(int64, []any) error { return nil }); err == nil || !strings.Contains(err.Error(), "initialize failed") {
+			t.Fatalf("Stream: want initialize failed error, got %v", err)
+		}
+		if _, err := db.StreamBatch(ctx, name, "SELECT 1", nil, 10, func([]map[string]any) error { return nil }); err == nil || !strings.Contains(err.Error(), "initialize failed") {
+			t.Fatalf("StreamBatch: want initialize failed error, got %v", err)
+		}
+	})
+
+	t.Run("closed during dial", func(t *testing.T) {
+		name := uniq("stream-close-during-dial")
+		d := newBlocking()
+		db.CreateForTest(db.Options{Name: name, LogLevel: logger.Silent}, d, 0)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := db.Query(ctx, name, "SELECT 1")
+			errCh <- err
+		}()
+		<-d.started
+		if err := db.CloseDB(name); err != nil {
+			t.Fatalf("CloseDB: %v", err)
+		}
+		select {
+		case err := <-errCh:
+			if err == nil || !strings.Contains(err.Error(), "closed") {
+				t.Fatalf("Query during CloseDB: want closed error, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Query did not exit after CloseDB")
+		}
+		close(d.release)
+		deadline := time.Now().Add(2 * time.Second)
+		for pool := d.Pool(); pool == nil || pool.Ping() == nil; {
+			if time.Now().After(deadline) {
+				t.Fatal("pool created during CloseDB must be closed")
+			}
+			time.Sleep(5 * time.Millisecond)
+			pool = d.Pool()
+		}
+	})
+}
+
+func TestGetDB_ConcurrentWaitersKeepTheirDialResult(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		name := uniq("test-synctest-round")
+		release := make(chan struct{})
+		d := &flakyDialector{Dialector: sqlite.Open(":memory:"), failures: 1, releaseFailure: release}
+		db.CreateForTest(db.Options{Name: name, LogLevel: logger.Silent}, d, 0)
+		defer func() { _ = db.CloseDB(name) }()
+
+		const waiters = 8
+		ctx := context.Background()
+		results := make(chan *gorm.DB, waiters)
+		for range waiters {
+			go func() { results <- db.GetDB(ctx, name) }()
+		}
+		synctest.Wait()
+		close(release)
+		if g := <-results; g == nil || g.Error == nil {
+			t.Fatal("first dial should fail")
+		}
+		if g := db.GetDB(ctx, name); g == nil || g.Error != nil {
+			t.Fatalf("a new caller should redial successfully, err=%v", g.Error)
+		}
+		for range waiters - 1 {
+			if g := <-results; g == nil || g.Error == nil {
+				t.Fatal("waiter received a connection from the next dial")
+			}
+		}
+	})
 }
 
 // flakyDialector 前 failures 次 Initialize 直接失败，之后委托真实 dialector。
 type flakyDialector struct {
 	gorm.Dialector
-	failures int
+	failures       int
+	releaseFailure <-chan struct{}
+	onAttempt      func()
 }
 
 func (d *flakyDialector) Initialize(gdb *gorm.DB) error {
+	if d.onAttempt != nil {
+		d.onAttempt()
+	}
 	if d.failures > 0 {
+		if d.releaseFailure != nil {
+			<-d.releaseFailure
+		}
 		d.failures--
 		return errors.New("initialize failed (test)")
 	}
@@ -574,9 +978,9 @@ func TestOpen_PluginFailureClosesPool(t *testing.T) {
 				opts.URL = scheme + "://test"
 				g, err = db.OpenDB(context.Background(), opts)
 			case "GetDB":
-				in := db.NewForTest(opts, d).WithRetry(time.Hour)
-				t.Cleanup(func() { _ = in.Close() })
-				go in.GetDB(context.Background())
+				db.CreateForTest(opts, d, time.Hour)
+				t.Cleanup(func() { _ = db.CloseDB(opts.Name) })
+				go func() { db.GetDB(context.Background(), opts.Name) }()
 				deadline := time.Now().Add(2 * time.Second)
 				for {
 					if pool := plugin.Pool(); pool != nil {
@@ -615,6 +1019,128 @@ func TestQuery_NotFound(t *testing.T) {
 	}
 }
 
+// TestGetDB_ChainableErrors 验证未注册实例与建连失败实例返回的 *gorm.DB 均支持全套 GORM 链式调用并保留原始错误链。
+func TestGetDB_ChainableErrors(t *testing.T) {
+	type sample struct {
+		ID   uint `gorm:"primaryKey"`
+		Name string
+	}
+
+	dialErr := errors.New("root dial refused")
+	failName := uniq("chain-dial-fail")
+	db.CreateForTest(
+		db.Options{Name: failName, LogLevel: logger.Silent, MaxRetry: 0},
+		&pluginDialector{Dialector: sqlite.Open(":memory:"), plugin: &failingPlugin{err: dialErr}},
+		0,
+	)
+	t.Cleanup(func() { _ = db.CloseDB(failName) })
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, tt := range []struct {
+		name            string
+		inst            string
+		ctx             context.Context
+		cancelAfterOpen bool
+		wantSub         string
+		wantIs          error
+	}{
+		{"not found", uniq("missing-inst"), context.Background(), false, "not found", nil},
+		{"not found nil ctx", uniq("missing-nil-ctx"), nil, false, "not found", nil},
+		{"not found canceled ctx", uniq("missing-canceled-ctx"), canceledCtx, false, "not found", nil},
+		{"dial failed", failName, context.Background(), false, "root dial refused", dialErr},
+		{"dial failed then ctx canceled", failName, context.Background(), true, "root dial refused", dialErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			check := func(op string, err error) {
+				t.Helper()
+				if err == nil || !strings.Contains(err.Error(), tt.wantSub) {
+					t.Fatalf("%s: got err=%v, want substring %q", op, err, tt.wantSub)
+				}
+				if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
+					t.Fatalf("%s: error chain lost %v: got %v", op, tt.wantIs, err)
+				}
+				if errors.Is(err, gorm.ErrInvalidTransaction) || errors.Is(err, gorm.ErrInvalidDB) {
+					t.Fatalf("%s: error polluted with GORM placeholder error: %v", op, err)
+				}
+				if errors.Is(err, context.Canceled) {
+					t.Fatalf("%s: original error overwritten by context.Canceled: %v", op, err)
+				}
+			}
+
+			ctx := tt.ctx
+			var cancelReq context.CancelFunc
+			if tt.cancelAfterOpen {
+				ctx, cancelReq = context.WithCancel(ctx)
+				defer cancelReq()
+			}
+			g := db.GetDB(ctx, tt.inst)
+			if cancelReq != nil {
+				cancelReq()
+			}
+			if g == nil {
+				t.Fatal("GetDB returned nil")
+			}
+			check("g.Error", g.Error)
+
+			var list []sample
+			check("Where+Find", g.Where("name = ?", "alice").Order("id").Limit(5).Find(&list).Error)
+			check("Create", g.Create(&sample{Name: "alice"}).Error)
+			check("Updates", g.Model(&sample{ID: 1}).Updates(map[string]any{"name": "bob"}).Error)
+			check("Delete", g.Delete(&sample{ID: 1}).Error)
+
+			var cnt int64
+			check("Count", g.Table("samples").Count(&cnt).Error)
+
+			var n int
+			check("Raw+Scan", g.Raw("SELECT 1").Scan(&n).Error)
+			check("Exec", g.Exec("DELETE FROM samples").Error)
+
+			rows, err := g.Raw("SELECT 1").Rows()
+			if rows != nil {
+				_ = rows.Close()
+				t.Fatal("Rows returned non-nil *sql.Rows")
+			}
+			check("Rows", err)
+			check("Row+Scan", g.Raw("SELECT 1").Row().Scan(&n))
+
+			var s string
+			check("Model+Row+Scan", g.Model(&sample{}).Select("name").Where("id = ?", 1).Row().Scan(&s))
+			check("Table+Row+Scan", g.Table("samples").Select("name").Row().Scan(&s))
+			modelRows, err := g.Model(&sample{}).Select("name").Rows()
+			if modelRows != nil {
+				_ = modelRows.Close()
+				t.Fatal("Model+Rows returned non-nil *sql.Rows")
+			}
+			check("Model+Rows", err)
+			var scanned sample
+			check("Model+Scan", g.Model(&sample{}).Where("id = ?", 1).Scan(&scanned).Error)
+
+			txCalled := false
+			check("Transaction", g.Transaction(func(*gorm.DB) error {
+				txCalled = true
+				return nil
+			}))
+			if txCalled {
+				t.Fatal("Transaction callback must not run on failed handle")
+			}
+			check("Begin", g.Begin().Error)
+			check("Connection", g.Connection(func(*gorm.DB) error {
+				txCalled = true
+				return nil
+			}))
+
+			sqlDB, err := g.DB()
+			if sqlDB != nil {
+				t.Fatal("DB() returned non-nil *sql.DB")
+			}
+			check("DB", err)
+			check("AutoMigrate", g.AutoMigrate(&sample{}))
+		})
+	}
+}
+
 // blockingDialector Initialize 先通知 started，等 release 后再真正建连，并记下建出的连接池。
 // pool 由拨号 goroutine 写入、测试主 goroutine 读取，用原子指针避免数据竞争。
 type blockingDialector struct {
@@ -641,60 +1167,73 @@ func newBlocking() *blockingDialector {
 	return &blockingDialector{Dialector: sqlite.Open(":memory:"), started: make(chan struct{}), release: make(chan struct{})}
 }
 
-// TestClose_DuringConnect 建连过程中 Close：建连完成后新连接池必须被关闭，不能泄漏
+// TestClose_DuringConnect 建连过程中 CloseDB（含同名重新注册）：等待者立即唤醒并返回携带 closed 错误的会话，
+// 旧实例后台建连完成后的连接池被立即关闭，不会污染同名新注册实例。
 func TestClose_DuringConnect(t *testing.T) {
 	name := uniq("test-close-connect")
 	d := newBlocking()
-	in := db.Load(db.NewForTest(db.Options{Name: name, LogLevel: logger.Silent}, d))
-	// GetDB 走实例方法：等待者会一直阻塞，期间不再访问全局 dbm，避免与后续注册的写入竞争。
-	returned := make(chan struct{})
-	go func() {
-		in.GetDB(context.Background())
-		close(returned)
-	}()
+	db.CreateForTest(db.Options{Name: name, LogLevel: logger.Silent}, d, 0)
+	returned := make(chan *gorm.DB, 1)
+	go func() { returned <- db.GetDB(context.Background(), name) }()
 	<-d.started
-	if err := in.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	if err := db.CloseDB(name); err != nil {
+		t.Fatalf("CloseDB: %v", err)
 	}
-	close(d.release)
+	// 底层拨号尚未放行时，CloseDB 已应唤醒等待者并返回 closed 错误会话。
 	select {
-	case <-returned:
-		t.Fatal("GetDB returned without a usable connection")
-	case <-time.After(200 * time.Millisecond):
+	case g := <-returned:
+		if g == nil || g.Error == nil || !strings.Contains(g.Error.Error(), "closed") {
+			t.Fatalf("GetDB must return closed error after CloseDB, got %v", g)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("GetDB did not exit after CloseDB")
 	}
+
+	// 旧拨号尚未结束时立即同名重新 CreateDB 并建连，放行旧拨号后新实例不得被覆盖。
+	if err := db.CreateDB(memoryOpts(name)); err != nil {
+		t.Fatalf("re-CreateDB: %v", err)
+	}
+	t.Cleanup(func() { _ = db.CloseDB(name) })
+	newG := db.GetDB(context.Background(), name)
+	if newG == nil || newG.Error != nil {
+		t.Fatalf("re-registered GetDB failed: %v", newG)
+	}
+	newPool, err := newG.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	close(d.release)
 	deadline := time.Now().Add(2 * time.Second)
 	for pool := d.Pool(); pool == nil || pool.Ping() == nil; {
 		if time.Now().After(deadline) {
-			t.Fatal("pool created during Close must be closed")
+			t.Fatal("pool created during CloseDB must be closed")
 		}
 		time.Sleep(5 * time.Millisecond)
 		pool = d.Pool()
 	}
+
+	afterPool, err := db.GetDB(context.Background(), name).DB()
+	if err != nil || afterPool != newPool || afterPool.Ping() != nil {
+		t.Fatalf("re-registered instance pool corrupted: same=%v, err=%v", afterPool == newPool, err)
+	}
 }
 
-// TestClose_BeforeConnect 未建连就 Close：之后 GetDB 不再拨号，并一直等待。
+// TestClose_BeforeConnect 未建连就 CloseDB：配置已注销，不发起拨号，后续访问报未找到。
 func TestClose_BeforeConnect(t *testing.T) {
 	name := uniq("test-close-before")
 	d := newBlocking()
-	close(d.release) // 若错误地发起了建连，让它立即完成，由下面的断言报错而不是挂住
-	in := db.Load(db.NewForTest(db.Options{Name: name, LogLevel: logger.Silent}, d))
-	if err := in.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	close(d.release)
+	db.CreateForTest(db.Options{Name: name, LogLevel: logger.Silent}, d, 0)
+	if err := db.CloseDB(name); err != nil {
+		t.Fatalf("CloseDB: %v", err)
 	}
-	// GetDB 走实例方法：等待者会一直阻塞，期间不再访问全局 dbm，避免与后续注册的写入竞争。
-	returned := make(chan struct{})
-	go func() {
-		in.GetDB(context.Background())
-		close(returned)
-	}()
-	select {
-	case <-returned:
-		t.Fatal("GetDB returned after Close")
-	case <-time.After(50 * time.Millisecond):
+	if _, err := db.Query(context.Background(), name, "SELECT 1"); err == nil {
+		t.Fatal("expect not found error after CloseDB")
 	}
 	select {
 	case <-d.started:
-		t.Fatal("dialed after Close")
+		t.Fatal("dialed after CloseDB")
 	default:
 	}
 }
@@ -710,7 +1249,7 @@ func TestTransaction_CommitAndRollback(t *testing.T) {
 	if err := db.CreateDB(memoryOpts(name)); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Get(name).Close() })
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 	g := db.GetDB(ctx, name)
 	if err := g.Exec("CREATE TABLE t(id INTEGER)").Error; err != nil {
 		t.Fatal(err)
@@ -734,12 +1273,11 @@ func TestTransaction_CommitAndRollback(t *testing.T) {
 	}
 }
 
-// TestGetDB_RetryUntilConnected 第一次拨号失败时 GetDB 继续等，重试成功后返回可用连接。
+// TestGetDB_RetryUntilConnected 第一次拨号失败时 GetDB 继续等，重试成功后缓存至实例并返回可用连接。
 func TestGetDB_RetryUntilConnected(t *testing.T) {
 	name := uniq("test-retry")
-	in := db.NewForTest(db.Options{Name: name, LogLevel: logger.Silent}, &flakyDialector{Dialector: sqlite.Open(":memory:"), failures: 1})
-	db.Load(in.WithRetry(100 * time.Millisecond))
-	t.Cleanup(func() { _ = in.Close() })
+	db.CreateForTest(db.Options{Name: name, LogLevel: logger.Silent, MaxRetry: 1}, &flakyDialector{Dialector: sqlite.Open(":memory:"), failures: 1}, 100*time.Millisecond)
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 
 	start := time.Now()
 	got := make(chan *gorm.DB, 1)
@@ -749,6 +1287,9 @@ func TestGetDB_RetryUntilConnected(t *testing.T) {
 	case g = <-got:
 	case <-time.After(5 * time.Second):
 		t.Fatal("GetDB still waiting")
+	}
+	if g == nil {
+		t.Fatal("GetDB returned nil")
 	}
 	if d := time.Since(start); d < 100*time.Millisecond {
 		t.Fatalf("GetDB returned in %v, want to wait for the retry", d)
@@ -861,15 +1402,16 @@ func TestGetDB_OutageAndRecover(t *testing.T) {
 			s := &outageServer{plain: tt.plain}
 			name := uniq("outage")
 			opts := db.Options{Name: name, LogLevel: logger.Silent, Output: io.Discard, MaxOpenConns: 1, MaxIdleConns: 1}
-			in := db.Load(db.NewForTest(opts, &outageDialector{Dialector: sqlite.Open(":memory:"), s: s}))
-			t.Cleanup(func() { _ = in.Close() })
+			db.CreateForTest(opts, &outageDialector{Dialector: sqlite.Open(":memory:"), s: s}, 0)
+			t.Cleanup(func() { _ = db.CloseDB(name) })
 			ctx := context.Background()
 
 			rows, err := db.Query(ctx, name, "SELECT 1")
 			if err != nil || len(rows) != 1 || rows[0]["n"] != int64(1) {
 				t.Fatalf("before outage: rows=%v, err=%v", rows, err)
 			}
-			pool, err := db.GetDB(ctx, name).DB()
+			g := db.GetDB(ctx, name)
+			pool, err := g.DB()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -891,7 +1433,8 @@ func TestGetDB_OutageAndRecover(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("GetDB blocked during outage")
 			}
-			pool2, err := db.GetDB(ctx, name).DB()
+			g2 := db.GetDB(ctx, name)
+			pool2, err := g2.DB()
 			if err != nil || pool2 != pool {
 				t.Fatalf("pool replaced: %v", err)
 			}

@@ -41,7 +41,7 @@ func Open(ctx context.Context, options db.Options, opts ...db.Option) (*gorm.DB,
 	return db.OpenDB(ctx, options.WithScheme("mysql"), opts...)
 }
 
-// New 登记 MySQL 托管实例。首次 GetDB 时开始拨号，还没连上就等待。
+// New 按名登记 MySQL 托管配置，首次 GetDB 时懒加载建连（失败按 MaxRetry 重试）。
 func New(options db.Options, opts ...db.Option) error {
 	return db.CreateDB(options.WithScheme("mysql"), opts...)
 }

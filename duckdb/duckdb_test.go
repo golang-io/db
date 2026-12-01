@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -81,7 +82,7 @@ func TestCRUD(t *testing.T) {
 	}
 }
 
-// TestAutoMigrate 测试使用 DuckDB 专属迁移器自动建表，自增主键自动绑定序列。
+// TestAutoMigrate 测试使用 DuckDB 专属迁移器自动建表、幂等二次迁移与删表（DropTable）。
 func TestAutoMigrate(t *testing.T) {
 	g := open(t, "")
 	if err := g.AutoMigrate(&product{}); err != nil {
@@ -94,6 +95,13 @@ func TestAutoMigrate(t *testing.T) {
 	// 二次迁移幂等测试
 	if err := g.AutoMigrate(&product{}); err != nil {
 		t.Fatalf("re-AutoMigrate failed: %v", err)
+	}
+	// 验证复用内嵌 migrator.Migrator.DropTable 的删表与 IF EXISTS 幂等行为
+	if err := g.Migrator().DropTable(&product{}); err != nil || g.Migrator().HasTable(&product{}) {
+		t.Fatalf("DropTable failed: hasTable=%v, err=%v", g.Migrator().HasTable(&product{}), err)
+	}
+	if err := g.Migrator().DropTable(&product{}); err != nil {
+		t.Fatalf("idempotent DropTable failed: %v", err)
 	}
 }
 
@@ -181,11 +189,16 @@ func TestOnConflict(t *testing.T) {
 	}
 }
 
-// TestOffsetOnly 只有 Offset 时不能生成 LIMIT -1
+// TestOffsetOnly 验证使用 GORM 默认 INSERT / LIMIT / OFFSET 子句与忽略 FOR UPDATE 行锁子句。
 func TestOffsetOnly(t *testing.T) {
 	g := products(open(t, ""))
 	if err := g.Create(&[]product{{Code: "A"}, {Code: "B"}, {Code: "C"}}).Error; err != nil {
 		t.Fatalf("create: %v", err)
+	}
+	// INSERT OR IGNORE 走 GORM 默认 clause.Insert.Build
+	dup := product{ID: 1, Code: "DUP"}
+	if err := g.Clauses(clause.Insert{Modifier: "OR IGNORE"}).Create(&dup).Error; err != nil {
+		t.Fatalf("insert or ignore: %v", err)
 	}
 	var ps []product
 	if err := g.Order("id").Offset(1).Find(&ps).Error; err != nil || len(ps) != 2 || ps[0].Code != "B" {
@@ -193,6 +206,13 @@ func TestOffsetOnly(t *testing.T) {
 	}
 	if err := g.Order("id").Offset(1).Limit(1).Find(&ps).Error; err != nil || len(ps) != 1 || ps[0].Code != "B" {
 		t.Fatalf("offset+limit: len=%d, err=%v", len(ps), err)
+	}
+	if err := g.Order("id").Limit(0).Find(&ps).Error; err != nil || len(ps) != 0 {
+		t.Fatalf("limit 0: len=%d, err=%v", len(ps), err)
+	}
+	// FOR UPDATE 子句应被忽略而不报语法错误
+	if err := g.Clauses(clause.Locking{Strength: "UPDATE"}).Order("id").Limit(1).Find(&ps).Error; err != nil || len(ps) != 1 || ps[0].Code != "A" {
+		t.Fatalf("for update ignored: len=%d, err=%v", len(ps), err)
 	}
 }
 
@@ -351,7 +371,7 @@ func TestNewConcurrent(t *testing.T) {
 	if err := duckdb.New(db.Options{Name: name, URL: ":memory:", LogLevel: logger.Silent}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Get(name).Close() })
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 	g := db.GetDB(ctx, name)
 	if err := g.Exec("CREATE TABLE t(id INTEGER); INSERT INTO t VALUES (42)").Error; err != nil {
 		t.Fatal(err)
@@ -389,5 +409,34 @@ func TestFilePersists(t *testing.T) {
 	var got product
 	if err := g2.First(&got, "code = ?", "FILE").Error; err != nil || got.Price != 7 {
 		t.Fatalf("first: price=%d, err=%v", got.Price, err)
+	}
+}
+
+// TestInvalidDSNPrevalidatedWithoutLeakingSecret 验证非法 DSN 在 CreateDB / New / Open 阶段立即报错，且不回显内层密码。
+func TestInvalidDSNPrevalidatedWithoutLeakingSecret(t *testing.T) {
+	const secret = "SynthSecretPass99"
+	badDSNs := []string{
+		"http://admin:" + secret + "@127.0.0.1:notaport/db",
+		":memory:%zz?motherduck_token=" + secret,
+		"file.db\x00?token=" + secret,
+	}
+	for _, dsn := range badDSNs {
+		name := t.TempDir()
+		err := duckdb.New(db.Options{Name: name, URL: dsn})
+		if err == nil {
+			_ = db.CloseDB(name)
+			t.Fatalf("duckdb.New(%q) succeeded, want parse error", dsn)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("duckdb.New error leaked secret: %v", err)
+		}
+
+		_, err = db.Open(context.Background(), duckdb.Dialector(dsn), db.Options{LogLevel: logger.Silent})
+		if err == nil {
+			t.Fatalf("db.Open(Dialector(%q)) succeeded, want parse error", dsn)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("db.Open(Dialector) error leaked secret: %v", err)
+		}
 	}
 }

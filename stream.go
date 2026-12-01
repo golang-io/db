@@ -8,13 +8,12 @@ import (
 	"slices"
 )
 
-// queryRows 使用已注册实例查询原生行，未注册时返回错误。
+// queryRows 使用已注册实例查询原生行，未注册或建连失败时返回错误。
 func queryRows(ctx context.Context, name, query string, args []any) (*sql.Rows, error) {
-	in, ok := dbm[name]
-	if !ok {
-		return nil, fmt.Errorf("db %q not found", name)
+	g, err := connectDB(ctx, name)
+	if err != nil {
+		return nil, err
 	}
-	g := in.GetDB(ctx)
 	sqlDB, err := g.DB()
 	if err != nil {
 		return nil, fmt.Errorf("get db: %w", err)
@@ -103,8 +102,8 @@ func StreamBatch(ctx context.Context, name, query string, args []any, batch int,
 	}
 
 	var cnt int64
+	var batchRows []map[string]any
 	ptrs := make([]any, len(columns))
-	batchs := make([]map[string]any, 0, batch)
 	for rows.Next() {
 		values, err := scanRow(rows, ptrs)
 		if err != nil {
@@ -115,14 +114,18 @@ func StreamBatch(ctx context.Context, name, query string, args []any, batch int,
 		for i, col := range columns {
 			row[col] = values[i]
 		}
-		batchs = append(batchs, row)
+		if batchRows == nil {
+			// 限制初始预分配上限，防止调用方传入 math.MaxInt 等超大 batch 时触发 makeslice panic 或一次性预占巨量内存。
+			batchRows = make([]map[string]any, 0, min(batch, 1024))
+		}
+		batchRows = append(batchRows, row)
 
-		if len(batchs) == batch {
-			// 回调可能保留批次，不能直接复用同一切片。
-			if err = fun(slices.Clone(batchs)); err != nil {
+		if len(batchRows) == batch {
+			// 每批使用独立切片移交回调，避免回调保留批次时被后续读取覆盖。
+			if err = fun(batchRows); err != nil {
 				return cnt, err
 			}
-			batchs = batchs[:0]
+			batchRows = nil
 		}
 	}
 
@@ -130,10 +133,9 @@ func StreamBatch(ctx context.Context, name, query string, args []any, batch int,
 		return cnt, fmt.Errorf("rows err: %w", err)
 	}
 
-	if len(batchs) > 0 {
-		if err := fun(slices.Clone(batchs)); err != nil {
-			return cnt, err
-		}
+	if len(batchRows) > 0 {
+		// 尾批行数小于预分配容量 batch，克隆缩容避免回调保留切片时占住整块底层数组。
+		return cnt, fun(slices.Clone(batchRows))
 	}
 	return cnt, nil
 }

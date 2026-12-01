@@ -2,10 +2,13 @@ package sqlite_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -39,7 +42,7 @@ func TestSQLiteSubpackage(t *testing.T) {
 	if err := sqlite.New(db.Options{Name: name, URL: ":memory:"}); err != nil {
 		t.Fatalf("sqlite.New failed: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Get(name).Close() })
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 	g := db.GetDB(ctx, name)
 	if err := g.Raw("SELECT 42").Scan(&n).Error; err != nil || n != 42 {
 		t.Fatalf("query failed: err=%v, n=%d", err, n)
@@ -106,14 +109,21 @@ func TestSQLiteSavePoints(t *testing.T) {
 
 // TestSQLiteMemoryNew 私有内存库默认单连接，并发查询都落在建表的那个库上。
 func TestSQLiteMemoryNew(t *testing.T) {
-	for _, dsn := range []string{":memory:", "file:private?mode=memory", "sqlite://file:private?mode=memory&cache=private"} {
+	for _, dsn := range []string{
+		":memory:",
+		"file:private?mode=memory",
+		"sqlite://file:private?mode=memory&cache=private",
+		"sqlite://file:conflict?mode=memory&cache=shared&cache=private",
+		"file::memory:?cache=shared&cache=private",
+		"file:?mode=memory&cache=shared",
+	} {
 		t.Run(dsn, func(t *testing.T) {
 			ctx := context.Background()
 			name := t.TempDir()
 			if err := sqlite.New(db.Options{Name: name, URL: dsn}); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = db.Get(name).Close() })
+			t.Cleanup(func() { _ = db.CloseDB(name) })
 			g := db.GetDB(ctx, name)
 			if err := g.Exec("CREATE TABLE t(id INTEGER)").Error; err != nil {
 				t.Fatal(err)
@@ -140,7 +150,7 @@ func TestSQLiteMemdb(t *testing.T) {
 	if err := sqlite.New(db.Options{Name: name, URL: "file:/" + name + "?vfs=memdb"}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Get(name).Close() })
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 	g := db.GetDB(ctx, name)
 	if err := g.Exec("CREATE TABLE t(id INTEGER); INSERT INTO t VALUES (42)").Error; err != nil {
 		t.Fatal(err)
@@ -168,9 +178,18 @@ func TestSQLiteMemoryDefaults(t *testing.T) {
 		{"private-uri", "file:private?mode=memory", true, false},
 		{"private-cache", "file:private?mode=memory&cache=private", true, false},
 		{"shared-cache", "file:shared?mode=memory&cache=shared", true, true},
+		{"conflict-cache-last-private", "file:conflict_priv?mode=memory&cache=shared&cache=private", true, false},
+		{"conflict-cache-last-shared", "file:conflict_shared?mode=memory&cache=private&cache=shared", true, true},
+		{"conflict-memory-name-last-private", "file::memory:?cache=shared&cache=private", true, false},
+		{"anonymous-empty-name-shared", "file:?mode=memory&cache=shared", true, false},
+		{"override-mode-to-memory", "file:override_mem?mode=rwc&mode=memory", true, false},
+		{"override-mode-to-file", "file:override_file.db?mode=memory&mode=rwc", false, false},
+		{"memdb-with-mode-memory-private", "file:/memdb_override?vfs=memdb&mode=memory", true, false},
 		{"shared-memory-name", "file::memory:?cache=shared", true, true},
 		{"encoded-memory-name", "file:%3Amemory%3A", true, false},
 		{"encoded-mode", "file:encoded?mo%64e=mem%6fry&cache=shared", true, true},
+		{"encoded-conflict-cache", "file:enc_priv?mode=memory&cache=shared&%63ache=pri%76ate", true, false},
+		{"fragment-ignored-in-uri", "file:frag_priv?mode=memory#&cache=shared", true, false},
 		{"memdb", "file:/shared?vfs=memdb", true, true},
 		{"encoded-vfs", "file:/encoded?%76%66%73=%6D%65%6D%64%62", true, true},
 		{"private-memdb", "file:private?vfs=memdb", true, false},
@@ -183,7 +202,11 @@ func TestSQLiteMemoryDefaults(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dsn := tt.dsn
 			if !tt.memory {
-				dsn = filepath.Join(t.TempDir(), dsn)
+				if after, ok := strings.CutPrefix(dsn, "file:"); ok {
+					dsn = "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), after))
+				} else {
+					dsn = filepath.Join(t.TempDir(), dsn)
+				}
 			}
 			for _, prefix := range []string{"", "sqlite://", "SQLITE://"} {
 				for _, explicit := range []bool{false, true} {
@@ -271,7 +294,7 @@ func TestSQLiteMemoryRetainsIdleConnection(t *testing.T) {
 					} else {
 						err = db.CreateDB(opts, overrides...)
 						if err == nil {
-							t.Cleanup(func() { _ = db.Get(opts.Name).Close() })
+							t.Cleanup(func() { _ = db.CloseDB(opts.Name) })
 							g = db.GetDB(ctx, opts.Name)
 						}
 					}
@@ -329,7 +352,7 @@ func TestSQLiteFileURI(t *testing.T) {
 		if err := sqlite.New(db.Options{Name: name, URL: raw, MaxOpenConns: 1}); err != nil {
 			t.Fatalf("sqlite.New URI: %v", err)
 		}
-		t.Cleanup(func() { _ = db.Get(name).Close() })
+		t.Cleanup(func() { _ = db.CloseDB(name) })
 		g = db.GetDB(ctx, name)
 		var n, timeout int
 		var mode string
@@ -358,7 +381,7 @@ func TestSQLiteConcurrentTx(t *testing.T) {
 			if err := sqlite.New(db.Options{Name: name, URL: dsn, LogLevel: logger.Silent}); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = db.Get(name).Close() })
+			t.Cleanup(func() { _ = db.CloseDB(name) })
 			g := db.GetDB(ctx, name)
 			if err := g.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 0)").Error; err != nil {
 				t.Fatal(err)
@@ -390,29 +413,62 @@ func TestSQLiteConcurrentTx(t *testing.T) {
 	}
 }
 
-// TestSQLiteDSNTxLockFormatting 验证空查询串与 #fragment 下追加 _txlock=immediate 的格式，以及子包 Open/New 接收 db.Option。
+// TestSQLiteDSNTxLockFormatting 验证空查询串与 #fragment 下的 DSN 处理，并通过实际建连与事务读写校验 URI 可用性，以及子包 Open 接收 db.Option。
 func TestSQLiteDSNTxLockFormatting(t *testing.T) {
-	dir := t.TempDir()
-	baseFile := filepath.Join(dir, "empty_query.db")
 	for _, tt := range []struct {
-		name string
-		dsn  string
-		want string
+		name, file, raw, want string
 	}{
-		{"empty trailing question mark", baseFile + "?", baseFile + "?_txlock=immediate"},
-		{"plain filename with hash", filepath.Join(dir, "a#b.db"), filepath.Join(dir, "a#b.db") + "?_txlock=immediate"},
-		{"file uri with fragment", "file:" + filepath.ToSlash(baseFile) + "#frag", "file:" + filepath.ToSlash(baseFile) + "?_txlock=immediate#frag"},
-		{"file uri with query and fragment", "file:" + filepath.ToSlash(baseFile) + "?mode=rwc#frag", "file:" + filepath.ToSlash(baseFile) + "?mode=rwc&_txlock=immediate#frag"},
+		{"empty trailing question mark", "app.db", "FILE?", "FILE?_txlock=immediate"},
+		{"plain filename with hash", "a#b.db", "FILE", "FILE?_txlock=immediate"},
+		{"file uri with fragment", "app.db", "URI#ref", "URI?_txlock=immediate"},
+		{"file uri with empty query and fragment", "app.db", "URI?#ref", "URI?_txlock=immediate"},
+		{"file uri with query and fragment", "app.db", "URI?mode=rwc#ref", "URI?mode=rwc&_txlock=immediate"},
+		{"file uri with explicit txlock and fragment", "app.db", "URI?_txlock=deferred#ref", "URI?_txlock=deferred"},
+		{"file uri with pragma-like fragment", "app.db", "URI#?_pragma=query_only(1)", "URI?_txlock=immediate"},
+		{"file uri with encoded hash and fragment", "enc#hash.db", "URI?mode=rwc#ref", "URI?mode=rwc&_txlock=immediate"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			d := sqlite.Dialector(tt.dsn)
-			got := reflect.ValueOf(d).FieldByName("DSN").String()
-			if got != tt.want {
-				t.Fatalf("DSN = %q, want %q", got, tt.want)
+			wantFile := filepath.Join(t.TempDir(), tt.file)
+			uri := "file:" + strings.ReplaceAll(filepath.ToSlash(wantFile), "#", "%23")
+			r := strings.NewReplacer("FILE", wantFile, "URI", uri)
+			dsn, want := r.Replace(tt.raw), r.Replace(tt.want)
+
+			d := sqlite.Dialector(dsn)
+			if got := reflect.ValueOf(d).FieldByName("DSN").String(); got != want {
+				t.Fatalf("DSN = %q, want %q", got, want)
+			}
+			// 实际打开连接并执行事务读写，确保下游驱动接受该 DSN 且 _txlock 在 BEGIN 时正常生效。
+			g, err := sqlite.Open(context.Background(), db.Options{URL: dsn, LogLevel: logger.Silent})
+			if err != nil {
+				t.Fatalf("sqlite.Open(%q): %v", dsn, err)
+			}
+			pool, err := g.DB()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pool.Close() })
+			if err := g.Transaction(func(tx *gorm.DB) error {
+				if err := tx.Exec("CREATE TABLE t(id INT); INSERT INTO t VALUES (42)").Error; err != nil {
+					return err
+				}
+				var n int
+				if err := tx.Raw("SELECT id FROM t").Scan(&n).Error; err != nil {
+					return err
+				}
+				if n != 42 {
+					return fmt.Errorf("got %d, want 42", n)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("transaction on %q failed: %v", dsn, err)
+			}
+			if _, err := os.Stat(wantFile); err != nil {
+				t.Fatalf("expected database file %q: %v", wantFile, err)
 			}
 		})
 	}
 
+	baseFile := filepath.Join(t.TempDir(), "opt.db")
 	g, err := sqlite.Open(context.Background(), db.Options{URL: baseFile + "?"}, db.MaxIdleConns(0), db.LogLevel(logger.Silent))
 	if err != nil {
 		t.Fatalf("sqlite.Open with Option: %v", err)
@@ -428,5 +484,40 @@ func TestSQLiteDSNTxLockFormatting(t *testing.T) {
 	}
 	if got := pool.Stats().Idle; got != 0 {
 		t.Fatalf("idle conns = %d, want 0 from db.MaxIdleConns(0)", got)
+	}
+}
+
+// TestSQLiteRejectsNulDSN 验证空串、含 %00 的 file URI 或含原始 NUL 字节的 DSN 在 Open / New / Dialector 入口均被拒绝，
+// 防止底层 sqlite3ParseUri 在 %00 处截断路径打开截断后的文件，或与 Go 侧内存库判定产生分歧。
+func TestSQLiteRejectsNulDSN(t *testing.T) {
+	truncatedFile := filepath.Join(t.TempDir(), "truncated.db")
+	truncatedURI := "file:" + filepath.ToSlash(truncatedFile) + "%00.ignored"
+
+	for _, dsn := range []string{
+		"",
+		truncatedURI,
+		"file:test?mode=memory%00ignored&cache=private",
+		"file:test#frag%00ignored",
+		"file::memory:%00ignored",
+		":memory:\x00ignored",
+		"file:test?mode=memory\x00ignored",
+	} {
+		t.Run(dsn, func(t *testing.T) {
+			if _, err := sqlite.Open(context.Background(), db.Options{URL: dsn, LogLevel: logger.Silent}); err == nil {
+				t.Fatalf("sqlite.Open(%q) expected error, got nil", dsn)
+			}
+			if err := sqlite.New(db.Options{Name: t.TempDir(), URL: dsn}); err == nil {
+				t.Fatalf("sqlite.New(%q) expected error, got nil", dsn)
+			}
+			if _, err := db.Open(context.Background(), sqlite.Dialector(dsn), db.Options{LogLevel: logger.Silent}); err == nil {
+				t.Fatalf("db.Open(sqlite.Dialector(%q)) expected error, got nil", dsn)
+			}
+		})
+	}
+	if _, err := sqlite.Open(context.Background(), db.Options{URL: "sqlite://file:test?mode=memory%00ignored&cache=private"}); err == nil {
+		t.Fatal("sqlite.Open with sqlite:// prefix expected error, got nil")
+	}
+	if _, err := os.Stat(truncatedFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("truncated target file must not be created, stat err=%v", err)
 	}
 }

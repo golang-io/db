@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"path"
 	"runtime"
 	"strings"
@@ -38,8 +40,11 @@ type DBLogger struct {
 	LongQueryTime time.Duration   // 慢查询阈值，超过打 SLOW 前缀
 }
 
-// NewDBLogger 创建 SQL 日志记录器。
+// NewDBLogger 创建 SQL 日志记录器；output 为 nil 时默认写入 os.Stdout。
 func NewDBLogger(output Output, level logger.LogLevel, longQueryTime time.Duration) *DBLogger {
+	if output == nil {
+		output = log.New(os.Stdout, "", log.LstdFlags|log.Lmicroseconds)
+	}
 	return &DBLogger{
 		output:        output,
 		LogLevel:      level,

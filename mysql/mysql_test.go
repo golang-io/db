@@ -35,7 +35,7 @@ func TestMySQLNewDSN(t *testing.T) {
 			if err := mysql.New(opts, db.Name(name)); err != nil {
 				t.Fatalf("mysql.New DSN: %v", err)
 			}
-			t.Cleanup(func() { _ = db.Get(name).Close() })
+			t.Cleanup(func() { _ = db.CloseDB(name) })
 		}
 	}
 }

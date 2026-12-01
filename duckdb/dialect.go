@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"reflect"
 	"strconv"
@@ -28,8 +27,11 @@ func (dialect) Name() string {
 	return "duckdb"
 }
 
-// Initialize 打开连接池并注册 callbacks（支持 ON CONFLICT / RETURNING）。
+// Initialize 打开连接池并注册 callbacks（支持 ON CONFLICT / RETURNING），忽略不支持的行级锁子句（FOR UPDATE / FOR SHARE）。
 func (d dialect) Initialize(db *gorm.DB) error {
+	if err := validateDSN(d.dsn); err != nil {
+		return err
+	}
 	callbacks.RegisterDefaultCallbacks(db, &callbacks.Config{
 		CreateClauses: []string{"INSERT", "VALUES", "ON CONFLICT", "RETURNING"},
 		UpdateClauses: []string{"UPDATE", "SET", "FROM", "WHERE", "RETURNING"},
@@ -40,55 +42,16 @@ func (d dialect) Initialize(db *gorm.DB) error {
 		return err
 	}
 	db.ConnPool = conn
-	maps.Copy(db.ClauseBuilders, d.ClauseBuilders())
-	return nil
-}
-
-// ClauseBuilders 定制 INSERT / LIMIT，忽略 FOR UPDATE（DuckDB 没有行锁）。
-func (dialect) ClauseBuilders() map[string]clause.ClauseBuilder {
-	return map[string]clause.ClauseBuilder{
-		"INSERT": func(c clause.Clause, builder clause.Builder) {
-			if insert, ok := c.Expression.(clause.Insert); ok {
-				if stmt, ok := builder.(*gorm.Statement); ok {
-					stmt.WriteString("INSERT ")
-					if insert.Modifier != "" {
-						stmt.WriteString(insert.Modifier)
-						stmt.WriteByte(' ')
-					}
-					stmt.WriteString("INTO ")
-					if insert.Table.Name == "" {
-						stmt.WriteQuoted(clause.Table{Name: clause.CurrentTable})
-					} else {
-						stmt.WriteQuoted(insert.Table)
-					}
-					return
-				}
-			}
-			c.Build(builder)
-		},
-		"LIMIT": func(c clause.Clause, builder clause.Builder) {
-			if limit, ok := c.Expression.(clause.Limit); ok {
-				hasLimit := limit.Limit != nil && *limit.Limit >= 0
-				if hasLimit {
-					builder.WriteString("LIMIT ")
-					builder.WriteString(strconv.Itoa(*limit.Limit))
-				}
-				if limit.Offset > 0 {
-					if hasLimit {
-						builder.WriteByte(' ')
-					}
-					builder.WriteString("OFFSET ")
-					builder.WriteString(strconv.Itoa(limit.Offset))
-				}
-			}
-		},
-		"FOR": func(c clause.Clause, builder clause.Builder) {
+	// DuckDB 无行级锁语法，忽略 clause.Locking，其余子句（INSERT / LIMIT / OFFSET 等）直接使用 GORM 默认实现。
+	if _, ok := db.ClauseBuilders["FOR"]; !ok {
+		db.ClauseBuilders["FOR"] = func(c clause.Clause, builder clause.Builder) {
 			if _, ok := c.Expression.(clause.Locking); ok {
 				return
 			}
 			c.Build(builder)
-		},
+		}
 	}
+	return nil
 }
 
 func (dialect) DefaultValueOf(*schema.Field) clause.Expression {
@@ -110,6 +73,9 @@ func (dialect) DataTypeOf(field *schema.Field) string {
 	case schema.Bool:
 		return "BOOLEAN"
 	case schema.Int, schema.Uint:
+		if val, ok := field.TagSettings["TYPE"]; ok && field.DataType == schema.Int {
+			return val
+		}
 		size := field.Size
 		if field.DataType == schema.Uint {
 			if size == 0 || size >= 64 {
@@ -125,6 +91,9 @@ func (dialect) DataTypeOf(field *schema.Field) string {
 		}
 		return "BIGINT"
 	case schema.Float:
+		if val, ok := field.TagSettings["TYPE"]; ok {
+			return val
+		}
 		if field.Precision > 0 {
 			if field.Scale > 0 {
 				return fmt.Sprintf("DECIMAL(%d,%d)", field.Precision, field.Scale)

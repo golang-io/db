@@ -368,6 +368,7 @@ func mustAdmin(t *testing.T, admin *sql.DB, query string) {
 
 // appOptions 把超时写进 Options，由 mysql 工厂回填到 DSN 的零值。
 // 读写超时设短，避免把“对端已断开”误判成用例卡死。
+// MaxRetry=-1：故障注入用例需要无限重试，才能覆盖“修好后同一轮等待返回”。
 func appOptions(name, rawURL string, log db.Logger) db.Options {
 	return db.Options{
 		Name:            name,
@@ -379,6 +380,7 @@ func appOptions(name, rawURL string, log db.Logger) db.Options {
 		MaxIdleConns:    1,
 		ConnMaxLifeTime: time.Hour,
 		ConnMaxIdleTime: time.Hour,
+		MaxRetry:        -1,
 		LogLevel:        logger.Silent,
 		Output:          io.Discard,
 		Log:             log,
@@ -740,10 +742,9 @@ func wrongPasswordThenFixed(t *testing.T, live liveMySQL) {
 	mustCreateDB(t, appOptions(name, mysqlURL(account.user, correct, live.addr, account.db), log))
 	returned, done := startGetDB(name)
 	t.Cleanup(func() {
+		_ = db.CloseDB(name)
 		waitDone(t, done)
-		_ = db.Get(name).Close()
 	})
-	// 清理时先把密码改回 DSN 中的值，阻塞中的 GetDB 才能在 Close 之前返回。
 	t.Cleanup(func() { live.restorePassword(t, account.user, correct) })
 
 	failedAt := waitDialFailure(t, returned, log)
@@ -757,7 +758,7 @@ func passwordChangedAfterConnect(t *testing.T, live liveMySQL) {
 	account := live.createAccount(t)
 	name := uniq("mysql-pass-changed")
 	mustCreateDB(t, appOptions(name, mysqlURL(account.user, account.pass, live.addr, account.db), nil))
-	t.Cleanup(func() { _ = db.Get(name).Close() })
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 
 	g := db.GetDB(context.Background(), name)
 	mustQuery(t, g)
@@ -783,7 +784,7 @@ func proxyOutageThenRecover(t *testing.T, live liveMySQL) {
 	proxy := startTCPProxy(t, live.addr)
 	name := uniq("mysql-outage")
 	mustCreateDB(t, appOptions(name, mysqlURL(account.user, account.pass, proxy.Addr(), account.db), nil))
-	t.Cleanup(func() { _ = db.Get(name).Close() })
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 
 	g := db.GetDB(context.Background(), name)
 	mustQuery(t, g)
@@ -816,7 +817,7 @@ func passwordChangedThenRestored(t *testing.T, live liveMySQL) {
 	account := live.createAccount(t)
 	name := uniq("mysql-pass-restored")
 	mustCreateDB(t, appOptions(name, mysqlURL(account.user, account.pass, live.addr, account.db), nil))
-	t.Cleanup(func() { _ = db.Get(name).Close() })
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 	t.Cleanup(func() { live.restorePassword(t, account.user, account.pass) })
 
 	g := db.GetDB(context.Background(), name)
@@ -850,8 +851,8 @@ func portRefusedThenAccept(t *testing.T, live liveMySQL) {
 	mustCreateDB(t, appOptions(name, mysqlURL(account.user, account.pass, proxy.Addr(), account.db), log))
 	returned, done := startGetDB(name)
 	t.Cleanup(func() {
+		_ = db.CloseDB(name)
 		waitDone(t, done)
-		_ = db.Get(name).Close()
 	})
 	t.Cleanup(func() {
 		if err := proxy.Resume(); err != nil {
@@ -872,7 +873,7 @@ func serverKillsConnection(t *testing.T, live liveMySQL) {
 	account := live.createAccount(t)
 	name := uniq("mysql-kill")
 	mustCreateDB(t, appOptions(name, mysqlURL(account.user, account.pass, live.addr, account.db), nil))
-	t.Cleanup(func() { _ = db.Get(name).Close() })
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 
 	g := db.GetDB(context.Background(), name)
 	mustQuery(t, g)
@@ -893,7 +894,7 @@ func transactionBrokenByDisconnect(t *testing.T, live liveMySQL) {
 	proxy := startTCPProxy(t, live.addr)
 	name := uniq("mysql-tx-break")
 	mustCreateDB(t, appOptions(name, mysqlURL(account.user, account.pass, proxy.Addr(), account.db), nil))
-	t.Cleanup(func() { _ = db.Get(name).Close() })
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 
 	g := db.GetDB(context.Background(), name)
 	if err := g.Exec("CREATE TABLE t (id INT PRIMARY KEY)").Error; err != nil {
@@ -917,7 +918,8 @@ func transactionBrokenByDisconnect(t *testing.T, live liveMySQL) {
 	if n := countRows(t, db.GetDB(context.Background(), name)); n != 0 {
 		t.Fatalf("rolled back transaction left %d rows", n)
 	}
-	if err := db.GetDB(context.Background(), name).Transaction(func(tx *gorm.DB) error {
+	gtx := db.GetDB(context.Background(), name)
+	if err := gtx.Transaction(func(tx *gorm.DB) error {
 		return tx.Exec("INSERT INTO t (id) VALUES (3)").Error
 	}); err != nil {
 		t.Fatal(err)
@@ -945,10 +947,10 @@ func concurrentGetDBWaits(t *testing.T, live liveMySQL) {
 		waits[i].ch, waits[i].done = startGetDB(name)
 	}
 	t.Cleanup(func() {
+		_ = db.CloseDB(name)
 		for _, w := range waits {
 			waitDone(t, w.done)
 		}
-		_ = db.Get(name).Close()
 	})
 	t.Cleanup(func() { live.restorePassword(t, account.user, correct) })
 

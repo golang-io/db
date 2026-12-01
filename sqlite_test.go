@@ -21,6 +21,9 @@ func TestSQLiteRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("db.OpenDB failed: %v", err)
 	}
+	if pool, err := gdb.DB(); err == nil {
+		t.Cleanup(func() { _ = pool.Close() })
+	}
 	if gdb.DisableAutomaticPing {
 		t.Fatal("automatic ping should be enabled")
 	}
@@ -37,6 +40,7 @@ func TestSQLiteRegistration(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("db.CreateDB failed: %v", err)
 	}
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 
 	g := db.GetDB(ctx, name)
 	if err := g.Raw("SELECT 42").Scan(&n).Error; err != nil || n != 42 {
@@ -91,6 +95,7 @@ func TestFileWAL(t *testing.T) {
 	if err := db.CreateDB(db.Options{Name: name, URL: url}); err != nil {
 		t.Fatalf("CreateDB: %v", err)
 	}
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 	var mode string
 	var timeout int
 	g := db.GetDB(context.Background(), name)
@@ -110,6 +115,7 @@ func TestMemoryConcurrent(t *testing.T) {
 			if err := db.CreateDB(opts); err != nil {
 				t.Fatalf("CreateDB: %v", err)
 			}
+			t.Cleanup(func() { _ = db.CloseDB(name) })
 			ctx := context.Background()
 			g := db.GetDB(ctx, name)
 			if err := g.Exec("CREATE TABLE t(id int)").Error; err != nil {
@@ -140,6 +146,7 @@ func TestMemdbKeepAlive(t *testing.T) {
 	if err := db.CreateDB(opts); err != nil {
 		t.Fatalf("CreateDB: %v", err)
 	}
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 	ctx := context.Background()
 	g := db.GetDB(ctx, name)
 	if err := g.Exec("CREATE TABLE t(id int)").Error; err != nil {
@@ -160,6 +167,7 @@ func TestMemdbNested(t *testing.T) {
 	if err := db.CreateDB(opts); err != nil {
 		t.Fatalf("CreateDB: %v", err)
 	}
+	t.Cleanup(func() { _ = db.CloseDB(name) })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	g := db.GetDB(ctx, name)
